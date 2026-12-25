@@ -1,0 +1,183 @@
+name: x11-record
+# Records a real play session: the game runs in a real X window (Xvfb), a real
+# X pointer drives it through xdotool, and ffmpeg grabs the screen. No synthetic
+# input events and no movie-maker mode, because five movie-maker attempts showed
+# the injected events were received by the tree yet never reached the game's
+# _unhandled_input handlers.
+on:
+  workflow_dispatch:
+    inputs:
+      game_repo:
+        description: "owner/repo of the Godot game"
+        required: true
+        default: "lm203688/shadowplay"
+      bundle_id:
+        description: "bundle id (reference only)"
+        required: false
+        default: "com.lixing.shadowplay"
+      frame_w:
+        description: "window / video width"
+        required: false
+        default: "1080"
+      frame_h:
+        description: "window / video height"
+        required: false
+        default: "1920"
+      seconds:
+        description: "capture length"
+        required: false
+        default: "50"
+
+jobs:
+  record:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout game
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o game.zip "https://codeload.github.com/${{ inputs.game_repo }}/zip/refs/heads/main"
+          rm -rf src game && mkdir -p src
+          unzip -q game.zip -d src
+          top=$(ls -d src/*/ | head -1)
+          mv "$top" game
+          rm -rf src
+          ls game | head -30
+
+      - name: Match the target frame size
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          W = int(os.environ["FRAME_W"]); H = int(os.environ["FRAME_H"])
+          p = Path("game/project.godot")
+          t = p.read_text(encoding="utf8")
+          for key, val in (("window/size/window_width_override", W),
+                           ("window/size/window_height_override", H)):
+              t, n = re.subn(rf"^{re.escape(key)}=\d+", f"{key}={val}", t, flags=re.M)
+              print(f"{key} -> {val} (hits={n})")
+          p.write_text(t, encoding="utf8")
+          PY
+        env:
+          FRAME_W: ${{ inputs.frame_w }}
+          FRAME_H: ${{ inputs.frame_h }}
+
+      - name: Install Godot 4.8, Xvfb, xdotool, ffmpeg
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb x11-utils xdotool libgl1-mesa-dri libglx-mesa0 libegl1 libglu1-mesa mesa-utils libasound2t64 ffmpeg > /dev/null
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o godot.zip "https://github.com/godotengine/godot/releases/download/4.8-stable/Godot_v4.8-stable_linux.x86_64.zip"
+          unzip -q -o godot.zip
+          GODOT=$(find . -maxdepth 2 -type f -name "Godot_v4.8*" | head -1)
+          chmod +x "$GODOT"
+          echo "$PWD/$GODOT" > "$RUNNER_TEMP/godot_path"
+          "$PWD/$GODOT" --version
+
+      - name: Import project
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          GODOT=$(cat godot_path)
+          cd game
+          timeout 300 "$GODOT" --headless --path . --import 2>&1 | tail -12 || true
+
+      - name: Record a real play session
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          GODOT=$(cat godot_path)
+          W=${{ inputs.frame_w }}
+          H=${{ inputs.frame_h }}
+          SEC=${{ inputs.seconds }}
+          export DISPLAY=:99
+          Xvfb :99 -screen 0 "${W}x${H}x24" -nolisten tcp > "$RUNNER_TEMP/xvfb.log" 2>&1 &
+          sleep 3
+          xdpyinfo -display :99 | head -5 || true
+          ( cd game && "$GODOT" --path . > "$RUNNER_TEMP/godot-run.log" 2>&1 ) &
+          GPID=$!
+          sleep 12
+          echo "--- windows ---"; xdotool search --name "." getwindowname %@ 2>/dev/null | head -10 || true
+          xdotool search --onlyvisible --name "." getwindowgeometry %@ 2>/dev/null | head -20 || true
+          ffmpeg -y -loglevel error -f x11grab -framerate 20 -video_size "${W}x${H}" -i ":99.0" -t "$SEC" -c:v libx264 -pix_fmt yuv420p -crf 20 -movflags +faststart "$RUNNER_TEMP/review-sim.mp4" > "$RUNNER_TEMP/ffmpeg.log" 2>&1 &
+          FPID=$!
+          sleep 2
+          python3 - "$W" "$H" <<'PY' > "$RUNNER_TEMP/input.log" 2>&1
+          import subprocess, sys, time
+          W, H = int(sys.argv[1]), int(sys.argv[2])
+
+          def sx(f): return str(int(f * W))
+          def sy(f): return str(int(f * H))
+
+          def cmd(*a):
+              subprocess.run(["xdotool", *a], check=False)
+
+          def settle(t=0.05):
+              time.sleep(t)
+
+          def tap(fx, fy):
+              cmd("mousemove", sx(fx), sy(fy)); settle()
+              cmd("click", "1"); print("tap", round(fx, 3), round(fy, 3), flush=True)
+              settle(0.3)
+
+          def drag(fx, fy, fx2, fy2, steps=14, dur=0.9):
+              cmd("mousemove", sx(fx), sy(fy)); settle(0.1)
+              cmd("mousedown", "1"); settle(0.05)
+              x1, y1 = fx * W, fy * H
+              x2, y2 = fx2 * W, fy2 * H
+              for i in range(1, steps + 1):
+                  t = i / steps
+                  cmd("mousemove", str(int(x1 + (x2 - x1) * t)), str(int(y1 + (y2 - y1) * t)))
+                  time.sleep(dur / steps)
+              settle(0.1)
+              cmd("mouseup", "1")
+              print("drag", round(fx, 3), round(fy, 3), "->", round(fx2, 3), round(fy2, 3), flush=True)
+              settle(0.4)
+
+          time.sleep(3)
+          tap(0.333, 0.895)           # HINT
+          time.sleep(2.5)
+          tap(0.822, 0.895)           # MAP
+          time.sleep(3.0)
+          tap(0.822, 0.895)           # close MAP
+          time.sleep(1.0)
+          drag(0.30, 0.72, 0.44, 0.52)
+          drag(0.62, 0.76, 0.50, 0.55)
+          drag(0.45, 0.66, 0.52, 0.50)
+          drag(0.80, 0.70, 0.58, 0.50)
+          drag(0.22, 0.66, 0.40, 0.48)
+          drag(0.55, 0.74, 0.48, 0.50)
+          time.sleep(1.0)
+          tap(0.133, 0.895)           # UNDO
+          time.sleep(2.0)
+          tap(0.333, 0.895)           # HINT again
+          time.sleep(4.0)
+          print("input script done", flush=True)
+          PY
+          cat "$RUNNER_TEMP/input.log" || true
+          wait $FPID || true
+          kill $GPID 2>/dev/null || true
+          sleep 1
+          tail -25 "$RUNNER_TEMP/godot-run.log" || true
+          ls -lh "$RUNNER_TEMP/review-sim.mp4" || true
+          mkdir -p "$RUNNER_TEMP/shots"
+          ffprobe -v error -show_entries format=duration,size:stream=codec_name,width,height,nb_frames -of default=nw=1 "$RUNNER_TEMP/review-sim.mp4" || true
+          ffmpeg -y -loglevel error -i "$RUNNER_TEMP/review-sim.mp4" -vf "select='eq(n\,60)+eq(n\,300)+eq(n\,600)+eq(n\,900)'" -vsync 0 "$RUNNER_TEMP/shots/f%02d.png" || true
+          ls -lh "$RUNNER_TEMP/shots" || true
+
+      - name: Upload recording
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: x11-recording
+          path: |
+            ${{ runner.temp }}/review-sim.mp4
+            ${{ runner.temp }}/shots
+            ${{ runner.temp }}/godot-run.log
+            ${{ runner.temp }}/input.log
+            ${{ runner.temp }}/ffmpeg.log
+          if-no-files-found: warn
