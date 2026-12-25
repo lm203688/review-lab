@@ -55,7 +55,7 @@ jobs:
           cd "$RUNNER_TEMP"
           LAB="$GITHUB_WORKSPACE/lab"
           mkdir -p game/scripts
-          cp "$LAB/review_autopilot_v4.gd" game/scripts/review_autopilot.gd
+          cp "$LAB/review_autopilot_v5.gd" game/scripts/review_autopilot.gd
           python3 - <<'PY'
           import os, re
           from pathlib import Path
