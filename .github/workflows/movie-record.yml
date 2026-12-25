@@ -126,9 +126,8 @@ jobs:
           set -e
           tail -30 "$RUNNER_TEMP/godot-run.log" || true
           ls -lh "$RUNNER_TEMP/raw.avi" || true
-          for f in $(find "$HOME/.local/share/godot/app_userdata" -name autopilot.log 2>/dev/null); do
-            cp "$f" "$RUNNER_TEMP/autopilot.log"; echo "autopilot log: $f"
-          done
+          find "$HOME/.local/share/godot/app_userdata" -name autopilot.log -exec cp {} "$RUNNER_TEMP/autopilot.log" \; 2>/dev/null || true
+          find "$HOME/.local/share/godot/app_userdata" -name autopilot_done -exec cp {} "$RUNNER_TEMP/autopilot_done" \; 2>/dev/null || true
           echo "--- autopilot log (head 12) ---"; head -12 "$RUNNER_TEMP/autopilot.log" 2>/dev/null || true
           echo "--- autopilot log (tail 12) ---"; tail -12 "$RUNNER_TEMP/autopilot.log" 2>/dev/null || true
           ls "$HOME/.local/share/godot/app_userdata" 2>/dev/null || true
