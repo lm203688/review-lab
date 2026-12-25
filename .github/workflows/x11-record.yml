@@ -124,9 +124,12 @@ jobs:
               cmd("click", "1"); print("tap", round(fx, 3), round(fy, 3), flush=True)
               settle(0.3)
 
-          def drag(fx, fy, fx2, fy2, steps=14, dur=0.9):
+          def drag(fx, fy, fx2, fy2, steps=16, dur=1.1, wheel=0):
               cmd("mousemove", sx(fx), sy(fy)); settle(0.1)
-              cmd("mousedown", "1"); settle(0.05)
+              cmd("mousedown", "1"); settle(0.08)
+              if wheel:
+                  for _ in range(wheel):
+                      cmd("click", "4"); time.sleep(0.12)
               x1, y1 = fx * W, fy * H
               x2, y2 = fx2 * W, fy2 * H
               for i in range(1, steps + 1):
@@ -139,23 +142,26 @@ jobs:
               settle(0.4)
 
           time.sleep(3)
-          tap(0.333, 0.895)           # HINT
-          time.sleep(2.5)
-          tap(0.822, 0.895)           # MAP
+          drag(0.33, 0.70, 0.50, 0.44, wheel=6)   # carry a piece toward the outline
+          time.sleep(1.5)
+          drag(0.68, 0.68, 0.55, 0.46, wheel=4)   # second piece
+          time.sleep(1.5)
+          tap(0.333, 0.895)                       # HINT
           time.sleep(3.0)
-          tap(0.822, 0.895)           # close MAP
+          drag(0.45, 0.75, 0.52, 0.50)            # nudge again
+          time.sleep(1.5)
+          tap(0.822, 0.895)                       # MAP
+          time.sleep(3.5)
+          tap(0.860, 0.955)                       # CLOSE the map
+          time.sleep(1.2)
+          cmd("key", "Escape")                    # belt and braces
           time.sleep(1.0)
-          drag(0.30, 0.72, 0.44, 0.52)
-          drag(0.62, 0.76, 0.50, 0.55)
-          drag(0.45, 0.66, 0.52, 0.50)
-          drag(0.80, 0.70, 0.58, 0.50)
-          drag(0.22, 0.66, 0.40, 0.48)
-          drag(0.55, 0.74, 0.48, 0.50)
-          time.sleep(1.0)
-          tap(0.133, 0.895)           # UNDO
-          time.sleep(2.0)
-          tap(0.333, 0.895)           # HINT again
-          time.sleep(4.0)
+          drag(0.72, 0.76, 0.58, 0.52, wheel=3)
+          time.sleep(1.2)
+          tap(0.133, 0.895)                       # UNDO
+          time.sleep(2.5)
+          tap(0.333, 0.895)                       # HINT again
+          time.sleep(5.0)
           print("input script done", flush=True)
           PY
           cat "$RUNNER_TEMP/input.log" || true
