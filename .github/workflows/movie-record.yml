@@ -7,13 +7,9 @@ on:
         required: true
         default: "lm203688/shadowplay"
       bundle_id:
-        description: "bundle id (for reference only)"
+        description: "bundle id (reference only)"
         required: false
         default: "com.lixing.shadowplay"
-      export_preset:
-        description: "Godot export preset name"
-        required: false
-        default: "iOS"
       frame_w:
         description: "video width"
         required: false
@@ -26,11 +22,15 @@ on:
         description: "target seconds"
         required: false
         default: "60"
+      plan_json:
+        description: "optional inline JSON action plan (see review_autopilot_v2.gd)"
+        required: false
+        default: ""
 
 jobs:
   record:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 90
     steps:
       - name: Checkout lab
         uses: actions/checkout@v4
@@ -49,26 +49,38 @@ jobs:
           rm -rf src
           ls game | head -40
 
-      - name: Inject autopilot (build-time only)
+      - name: Inject autopilot and match the target frame size
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
           LAB="$GITHUB_WORKSPACE/lab"
           mkdir -p game/scripts
-          cp "$LAB/review_autopilot_generic.gd" game/scripts/review_autopilot.gd
+          cp "$LAB/review_autopilot_v2.gd" game/scripts/review_autopilot.gd
           python3 - <<'PY'
+          import os, re
           from pathlib import Path
-          root = Path("game")
-          p = root / "project.godot"
+          W = int(os.environ["FRAME_W"]); H = int(os.environ["FRAME_H"])
+          p = Path("game/project.godot")
           t = p.read_text(encoding="utf8")
           line = 'ReviewAutopilot="*res://scripts/review_autopilot.gd"'
           if "ReviewAutopilot=" not in t:
-              t = t.replace("[autoload]\n", "[autoload]\n\n" + line + "\n", 1) if "[autoload]" in t else t + "\n[autoload]\n\n" + line + "\n"
-              p.write_text(t, encoding="utf8")
-          print("autoload ok")
+              if "[autoload]" in t:
+                  t = t.replace("[autoload]\n", "[autoload]\n\n" + line + "\n", 1)
+              else:
+                  t = t.rstrip() + "\n\n[autoload]\n\n" + line + "\n"
+          for key, val in (("viewport_width", W), ("viewport_height", H),
+                           ("window_width_override", W), ("window_height_override", H),
+                           ("window_width", W), ("window_height", H)):
+              t, n = re.subn(rf"^{key}=\d+", f"{key}={val}", t, flags=re.M)
+              if n:
+                  print(f"{key} -> {val}")
+          p.write_text(t, encoding="utf8")
           PY
+        env:
+          FRAME_W: ${{ inputs.frame_w }}
+          FRAME_H: ${{ inputs.frame_h }}
 
-      - name: Install Godot 4.8 + xvfb
+      - name: Install Godot 4.8 and xvfb
         run: |
           set -euo pipefail
           sudo apt-get update -qq
@@ -80,7 +92,6 @@ jobs:
           chmod +x "$GODOT"
           echo "$PWD/$GODOT" > "$RUNNER_TEMP/godot_path"
           "$PWD/$GODOT" --version
-          xvfb-run -a glxinfo -B | head -12 || true
 
       - name: Import project
         run: |
@@ -88,28 +99,41 @@ jobs:
           cd "$RUNNER_TEMP"
           GODOT=$(cat godot_path)
           cd game
-          timeout 300 "$GODOT" --headless --path . --import 2>&1 | tail -20 || true
+          timeout 300 "$GODOT" --headless --path . --import 2>&1 | tail -15 || true
+
+      - name: Prepare action plan
+        run: |
+          set -euo pipefail
+          if [ -n "${{ inputs.plan_json }}" ]; then
+            printf '%s' '${{ inputs.plan_json }}' > "$RUNNER_TEMP/plan.json"
+            python3 -c "import json,sys; json.load(open('$RUNNER_TEMP/plan.json')); print('plan ok')"
+          else
+            echo "no plan override, using built-in sweep"
+          fi
 
       - name: Render movie
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
           GODOT=$(cat godot_path)
+          FRAMES=$(( ${{ inputs.seconds }} * 30 ))
+          export APP_REVIEW_AUTOPILOT=1
+          if [ -f plan.json ]; then export APP_REVIEW_PLAN="$RUNNER_TEMP/plan.json"; fi
           cd game
-          SECONDS_TARGET=${{ inputs.seconds }}
-          FRAMES=$(( SECONDS_TARGET * 30 ))
           set +e
-          APP_REVIEW_AUTOPILOT=1 timeout 900 xvfb-run -a -s "-screen 0 1600x3200x24" \
+          timeout 3600 xvfb-run -a -s "-screen 0 1300x2700x24" \
             "$GODOT" --path . --write-movie "$RUNNER_TEMP/raw.avi" --fixed-fps 30 \
-            --resolution "${{ inputs.frame_w }}x${{ inputs.frame_h }}" \
             --quit-after "$FRAMES" > "$RUNNER_TEMP/godot-run.log" 2>&1
           echo "exit=$?"
           set -e
-          tail -40 "$RUNNER_TEMP/godot-run.log" || true
+          tail -30 "$RUNNER_TEMP/godot-run.log" || true
           ls -lh "$RUNNER_TEMP/raw.avi" || true
-          find . -name "autopilot.log" -exec cp {} "$RUNNER_TEMP/autopilot.log" \; 2>/dev/null || true
-          find . -name "autopilot_done" -exec cp {} "$RUNNER_TEMP/autopilot_done" \; 2>/dev/null || true
-          echo "--- autopilot log ---"; tail -30 "$RUNNER_TEMP/autopilot.log" 2>/dev/null || true
+          for f in $(find "$HOME/.local/share/godot/app_userdata" -name autopilot.log 2>/dev/null); do
+            cp "$f" "$RUNNER_TEMP/autopilot.log"; echo "autopilot log: $f"
+          done
+          echo "--- autopilot log (head 12) ---"; head -12 "$RUNNER_TEMP/autopilot.log" 2>/dev/null || true
+          echo "--- autopilot log (tail 12) ---"; tail -12 "$RUNNER_TEMP/autopilot.log" 2>/dev/null || true
+          ls "$HOME/.local/share/godot/app_userdata" 2>/dev/null || true
 
       - name: Convert to mp4
         run: |
@@ -117,9 +141,9 @@ jobs:
           cd "$RUNNER_TEMP"
           if [ -f raw.avi ]; then
             ffmpeg -y -loglevel error -i raw.avi -c:v libx264 -pix_fmt yuv420p -crf 23 -movflags +faststart review-sim.mp4 || true
-            ffprobe -v error -show_entries format=duration,size:stream=width,height,nb_frames -of default=nw=1 review-sim.mp4 || true
+            ffprobe -v error -show_entries format=duration,size:stream=codec_name,width,height,nb_frames -of default=nw=1 review-sim.mp4 || true
             mkdir -p shots
-            ffmpeg -y -loglevel error -i review-sim.mp4 -vf "select='eq(n\,30)+eq(n\,300)+eq(n\,900)'" -vsync 0 shots/f%02d.png || true
+            ffmpeg -y -loglevel error -i review-sim.mp4 -vf "select='eq(n\,90)+eq(n\,600)+eq(n\,1500)'" -vsync 0 shots/f%02d.png || true
             ls -lh review-sim.mp4 shots || true
           fi
 
