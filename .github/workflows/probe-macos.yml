@@ -1,0 +1,17 @@
+name: macos label probe
+on: workflow_dispatch
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        label: [macos-15, macos-15-intel, macos-26, macos-latest]
+    runs-on: ${{ matrix.label }}
+    continue-on-error: true
+    steps:
+      - name: Report
+        run: |
+          uname -m
+          sw_vers
+          xcodebuild -version
+          echo "runner image: ${{ matrix.label }}"
