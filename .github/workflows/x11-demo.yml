@@ -1,0 +1,133 @@
+name: x11-demo
+# Records a real product demo of a Godot game: the shipped build runs in a real
+# X window (Xvfb) and a small per-game driver script walks a natural session,
+# while ffmpeg grabs the screen. No movie-maker mode (injected input never
+# reached the game there) and no synthetic GUI events.
+on:
+  workflow_dispatch:
+    inputs:
+      game_repo:
+        description: "owner/repo of the Godot game"
+        required: true
+        default: "lm203688/last-spoon"
+      driver:
+        description: "driver script inside this repo"
+        required: false
+        default: "drivers/lastspoon.gd"
+      frame_w:
+        description: "window / video width"
+        required: false
+        default: "720"
+      frame_h:
+        description: "window / video height"
+        required: false
+        default: "1280"
+      seconds:
+        description: "capture length"
+        required: false
+        default: "60"
+
+jobs:
+  record:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout capture kit
+        uses: actions/checkout@v4
+
+      - name: Checkout game
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o game.zip "https://codeload.github.com/${{ inputs.game_repo }}/zip/refs/heads/main"
+          rm -rf src game && mkdir -p src
+          unzip -q game.zip -d src
+          top=$(ls -d src/*/ | head -1)
+          mv "$top" game
+          rm -rf src
+          ls game | head -30
+
+      - name: Install the demo driver
+        run: |
+          set -euo pipefail
+          cp "$GITHUB_WORKSPACE/${{ inputs.driver }}" "$RUNNER_TEMP/game/scripts/demo_driver.gd"
+          head -6 "$RUNNER_TEMP/game/scripts/demo_driver.gd"
+
+      - name: Match the target frame size
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          W = int(os.environ["FRAME_W"]); H = int(os.environ["FRAME_H"])
+          p = Path("game/project.godot")
+          t = p.read_text(encoding="utf8")
+          for key, val in (("window/size/window_width_override", W),
+                           ("window/size/window_height_override", H)):
+              t, n = re.subn(rf"^{re.escape(key)}=\d+", f"{key}={val}", t, flags=re.M)
+              print(f"{key} -> {val} (hits={n})")
+          p.write_text(t, encoding="utf8")
+          PY
+        env:
+          FRAME_W: ${{ inputs.frame_w }}
+          FRAME_H: ${{ inputs.frame_h }}
+
+      - name: Install Godot 4.8, Xvfb, ffmpeg
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb x11-utils libgl1-mesa-dri libglx-mesa0 libegl1 libglu1-mesa mesa-utils libasound2t64 ffmpeg > /dev/null
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o godot.zip "https://github.com/godotengine/godot/releases/download/4.8-stable/Godot_v4.8-stable_linux.x86_64.zip"
+          unzip -q -o godot.zip
+          GODOT=$(find . -maxdepth 2 -type f -name "Godot_v4.8*" | head -1)
+          chmod +x "$GODOT"
+          echo "$PWD/$GODOT" > "$RUNNER_TEMP/godot_path"
+          "$PWD/$GODOT" --version
+
+      - name: Import project
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          GODOT=$(cat godot_path)
+          cd game
+          timeout 300 "$GODOT" --headless --path . --import 2>&1 | tail -12 || true
+
+      - name: Record the demo
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          GODOT=$(cat godot_path)
+          W=${{ inputs.frame_w }}
+          H=${{ inputs.frame_h }}
+          SEC=${{ inputs.seconds }}
+          export DISPLAY=:99
+          Xvfb :99 -screen 0 "${W}x${H}x24" -nolisten tcp > "$RUNNER_TEMP/xvfb.log" 2>&1 &
+          sleep 3
+          xdpyinfo -display :99 | head -4 || true
+          ffmpeg -y -loglevel error -f x11grab -draw_mouse 0 -framerate 20 -video_size "${W}x${H}" -i ":99.0" -t "$SEC" -c:v libx264 -pix_fmt yuv420p -crf 20 -movflags +faststart "$RUNNER_TEMP/review-demo.mp4" > "$RUNNER_TEMP/ffmpeg.log" 2>&1 &
+          FPID=$!
+          sleep 2
+          ( cd game && timeout 180 "$GODOT" --path . -s res://scripts/demo_driver.gd > "$RUNNER_TEMP/driver.log" 2>&1 ) || true
+          wait $FPID || true
+          sleep 1
+          tail -30 "$RUNNER_TEMP/driver.log" || true
+          ls -lh "$RUNNER_TEMP/review-demo.mp4" || true
+          mkdir -p "$RUNNER_TEMP/shots"
+          ffprobe -v error -show_entries format=duration,size:stream=codec_name,width,height,nb_frames -of default=nw=1 "$RUNNER_TEMP/review-demo.mp4" || true
+          ffmpeg -y -loglevel error -i "$RUNNER_TEMP/review-demo.mp4" -vf "select='eq(n\,60)+eq(n\,240)+eq(n\,420)+eq(n\,600)+eq(n\,780)+eq(n\,960)'" -vsync 0 "$RUNNER_TEMP/shots/f%02d.png" || true
+          ls -lh "$RUNNER_TEMP/shots" || true
+
+      - name: Upload recording
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: x11-demo
+          path: |
+            ${{ runner.temp }}/review-demo.mp4
+            ${{ runner.temp }}/shots
+            ${{ runner.temp }}/driver.log
+            ${{ runner.temp }}/ffmpeg.log
+            ${{ runner.temp }}/xvfb.log
+          if-no-files-found: warn
