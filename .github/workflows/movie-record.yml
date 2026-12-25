@@ -50,7 +50,9 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          cp lab/review_autopilot_generic.gd game/scripts/review_autopilot.gd
+          LAB="$GITHUB_WORKSPACE/lab"
+          mkdir -p game/scripts
+          cp "$LAB/review_autopilot_generic.gd" game/scripts/review_autopilot.gd
           python3 - <<'PY'
           from pathlib import Path
           root = Path("game")
