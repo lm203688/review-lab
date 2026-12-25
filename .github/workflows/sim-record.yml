@@ -1,0 +1,226 @@
+name: simulator review recording (generic)
+
+# Review-lab: builds ANY of the Godot iOS game repos for the iOS simulator, injects a
+# hook-free autopilot at build time (no commit needed in the game repo), boots a simulator,
+# records a walkthrough and uploads the mp4 as an artifact.
+#
+# Dispatch inputs: game_repo (owner/repo), bundle_id, export_preset.
+on:
+  workflow_dispatch:
+    inputs:
+      game_repo:
+        description: "owner/repo of the Godot game (repo root must contain project.godot)"
+        required: true
+      bundle_id:
+        description: "CFBundleIdentifier of the exported app"
+        required: true
+      export_preset:
+        description: "Godot iOS export preset name"
+        default: "iOS"
+      autopilot_env:
+        description: "Env var that arms the injected autopilot (must be 1)"
+        default: "APP_REVIEW_AUTOPILOT"
+      max_wait_sec:
+        description: "Give up waiting for the autopilot marker after N seconds"
+        default: "200"
+      settle:
+        description: "Extra seconds of recording after the marker"
+        default: "6"
+      runner:
+        description: "Hosted macOS runner label"
+        default: "macos-15"
+
+permissions:
+  contents: read
+
+jobs:
+  record:
+    name: Boot simulator and record
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 70
+    steps:
+      - name: Checkout review-lab
+        uses: actions/checkout@v4
+        with:
+          path: lab
+
+      - name: Checkout game
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.game_repo }}
+          path: game
+
+      - name: Inject autopilot (build-time only)
+        run: |
+          set -euo pipefail
+          mkdir -p game/scripts
+          cp lab/review_autopilot_generic.gd game/scripts/review_autopilot_gd.tmp
+          python3 - <<'PY'
+          import io, re, pathlib
+          root = pathlib.Path("game")
+          src = pathlib.Path("lab/review_autopilot_generic.gd").read_text()
+          (root / "scripts/review_autopilot.gd").write_text(src)
+          pg = root / "project.godot"
+          txt = pg.read_text()
+          line = 'ReviewAutopilot="*res://scripts/review_autopilot.gd"'
+          if line in txt:
+              print("autoload already present")
+          elif "[autoload]" in txt:
+              txt = txt.replace("[autoload]", "[autoload]\n" + line, 1)
+              pg.write_text(txt)
+              print("autoload appended to existing section")
+          else:
+              txt = txt.rstrip() + "\n\n[autoload]\n" + line + "\n"
+              pg.write_text(txt)
+              print("autoload section created")
+          PY
+          rm -f game/scripts/review_autopilot_gd.tmp
+          grep -n "autoload" -A2 game/project.godot || true
+
+      - name: Toolchain report
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          sw_vers
+          uname -m
+          softwareupdate --install-rosetta --agree-to-license || true
+          xcrun simctl list runtimes
+
+      - name: Install Godot 4.8 and iOS export templates
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          ARCH=$(uname -m); echo "ARCH=$ARCH"
+          if [ "$ARCH" = "arm64" ]; then GURL="https://github.com/godotengine/godot/releases/download/4.8-stable/Godot_v4.8-stable_macos.arm64.zip"; else GURL="https://github.com/godotengine/godot/releases/download/4.8-stable/Godot_v4.8-stable_macos.x86_64.zip"; fi
+          curl -fsSL -o godot.zip "$GURL"
+          rm -rf godot_app && mkdir godot_app && unzip -q godot.zip -d godot_app
+          GODOT=$(find godot_app -type f -perm +111 -name "Godot*" | head -1)
+          echo "$PWD/$GODOT" > "$RUNNER_TEMP/godot_path"
+          "$GODOT" --version
+          curl -fsSL -o templates.tpz https://github.com/godotengine/godot/releases/download/4.8-stable/Godot_v4.8-stable_export_templates.tpz
+          rm -rf tpz && mkdir tpz && unzip -q templates.tpz -d tpz
+          DEST="$HOME/Library/Application Support/Godot/export_templates/4.8.stable"
+          mkdir -p "$DEST"
+          cp tpz/templates/* "$DEST"/
+          ls -lh "$DEST/ios.zip"
+
+      - name: Export iOS Xcode project
+        working-directory: game
+        run: |
+          set -euo pipefail
+          GODOT=$(cat "$RUNNER_TEMP/godot_path")
+          mkdir -p build/ios
+          "$GODOT" --headless --path . --import || true
+          "$GODOT" --headless --path . --export-debug "${{ inputs.export_preset }}" build/ios 2>&1 | tail -20
+          PROJECT=$(find build -maxdepth 3 -name "*.xcodeproj" | head -1)
+          echo "PROJECT=$PROJECT"; test -n "$PROJECT"
+          echo "PROJECT_PATH=$PWD/$PROJECT" >> "$GITHUB_ENV"
+
+      - name: Build for iOS simulator
+        run: |
+          set -uo pipefail
+          LIBGODOT=$(find game/build/ios -name "libgodot*.a" | head -1)
+          lipo -info "$LIBGODOT" || true
+          build_x86() {
+            local log="$1" dd="$2" extra="$3"
+            xcodebuild -project "$PROJECT_PATH" -scheme ios -configuration Debug \
+              -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+              ARCHS=x86_64 ONLY_ACTIVE_ARCH=NO -derivedDataPath "$dd" \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+              OTHER_LDFLAGS="$extra" build > "$log" 2>&1
+          }
+          if ! build_x86 "$RUNNER_TEMP/sim-1.log" "$RUNNER_TEMP/dd" ""; then
+            SYMS=$(grep -oE '"_[A-Za-z0-9_]+", referenced from:' "$RUNNER_TEMP/sim-1.log" | sed -E 's/^"(_[A-Za-z0-9_]+)".*/\1/' | sort -u)
+            echo "undefined count: $(echo "$SYMS" | wc -l)"
+            mkdir -p "$RUNNER_TEMP/stub"
+            : > "$RUNNER_TEMP/stub/accesskit_stub.c"
+            for s in $SYMS; do echo "void *${s#_} (void) { return 0; }" >> "$RUNNER_TEMP/stub/accesskit_stub.c"; done
+            SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
+            xcrun --sdk iphonesimulator clang -arch x86_64 -isysroot "$SDK" -O0 \
+              -c "$RUNNER_TEMP/stub/accesskit_stub.c" -o "$RUNNER_TEMP/stub/accesskit_stub.o"
+            xcrun --sdk iphonesimulator libtool -static -o "$RUNNER_TEMP/stub/libaccesskit_stub.a" "$RUNNER_TEMP/stub/accesskit_stub.o"
+            rm -rf "$RUNNER_TEMP/dd"
+            if ! build_x86 "$RUNNER_TEMP/sim-x86.log" "$RUNNER_TEMP/dd" "$RUNNER_TEMP/stub/libaccesskit_stub.a"; then
+              tail -30 "$RUNNER_TEMP/sim-x86.log"
+              echo "::error::x86_64 simulator build failed"
+              exit 1
+            fi
+          fi
+          APP=$(find "$RUNNER_TEMP/dd/Build/Products" -maxdepth 4 -name "*.app" | head -1)
+          echo "APP=$APP"; test -n "$APP"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist"
+          echo "APP_PATH=$APP" >> "$GITHUB_ENV"
+
+      - name: Create and boot simulator
+        run: |
+          set -euo pipefail
+          ALL=$(xcrun simctl list runtimes | grep -E '^iOS ' | grep -oE 'iOS-[0-9]+(-[0-9]+)?' | sort -u -V)
+          echo "available: $ALL"
+          OLD=$(echo "$ALL" | awk -F- '$2+0 <= 18' | tail -1)
+          PICK="${OLD:-$(echo "$ALL" | tail -1)}"
+          RUNTIME="com.apple.CoreSimulator.SimRuntime.${PICK}"
+          DEVTYPE=$(xcrun simctl list devicetypes | grep -oE 'com\.apple\.CoreSimulator\.SimDeviceType\.iPhone-16-Pro' | head -1)
+          if [ -z "${DEVTYPE:-}" ]; then DEVTYPE=$(xcrun simctl list devicetypes | grep -oE 'com\.apple\.CoreSimulator\.SimDeviceType\.iPhone-15' | head -1); fi
+          echo "RUNTIME=$RUNTIME DEVTYPE=$DEVTYPE"
+          UDID=$(xcrun simctl create "ReviewRecording" "$DEVTYPE" "$RUNTIME" || true)
+          if [ -z "${UDID:-}" ]; then
+            UDID=$(xcrun simctl list devices available | grep -E 'iPhone' | grep -oE '[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}' | head -1)
+          fi
+          echo "UDID=$UDID"; test -n "$UDID"
+          echo "UDID=$UDID" >> "$GITHUB_ENV"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl status_bar "$UDID" override --time "9:41" --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3 || true
+
+      - name: Install the app
+        run: |
+          set -euo pipefail
+          xcrun simctl install "$UDID" "$APP_PATH"
+          xcrun simctl get_app_container "$UDID" "${{ inputs.bundle_id }}" || true
+
+      - name: Record the app
+        run: |
+          set -uo pipefail
+          mkdir -p "$RUNNER_TEMP/shots"
+          rm -f "$RUNNER_TEMP/review-sim.mp4"
+          xcrun simctl io "$UDID" recordVideo --codec=h264 --force "$RUNNER_TEMP/review-sim.mp4" &
+          REC=$!
+          sleep 3
+          xcrun simctl io "$UDID" screenshot "$RUNNER_TEMP/shots/000-home.png" || true
+          SIMCTL_CHILD_${{ inputs.autopilot_env }}=1 xcrun simctl launch --terminate-running-process --console-pty "$UDID" "${{ inputs.bundle_id }}" > "$RUNNER_TEMP/app-console.log" 2>&1 &
+          CONSOLE=$!
+          DATA=""; FOUND=0; MAX=${{ inputs.max_wait_sec }}; CHUNK=3
+          for i in $(seq 1 $(( MAX / CHUNK ))); do
+            sleep $CHUNK
+            DATA=$(xcrun simctl get_app_container "$UDID" "${{ inputs.bundle_id }}" data 2>/dev/null || true)
+            if [ -n "${DATA:-}" ] && find "$DATA" -name autopilot_done 2>/dev/null | grep -q .; then
+              echo "autopilot marker found after $((i*CHUNK))s"; FOUND=1; break
+            fi
+          done
+          sleep ${{ inputs.settle }}
+          xcrun simctl io "$UDID" screenshot "$RUNNER_TEMP/shots/999-final.png" || true
+          kill -INT $REC || true
+          wait $REC || true
+          kill $CONSOLE || true
+          echo "marker_found=$FOUND"
+          ls -lh "$RUNNER_TEMP/review-sim.mp4"
+          if [ -n "${DATA:-}" ]; then
+            find "$DATA" -name "autopilot.log" -exec cp {} "$RUNNER_TEMP/autopilot.log" \; 2>/dev/null || true
+          fi
+          echo "--- app console ---"; tail -30 "$RUNNER_TEMP/app-console.log" || true
+          echo "--- autopilot log ---"; tail -50 "$RUNNER_TEMP/autopilot.log" 2>/dev/null || true
+
+      - name: Upload recording
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: review-sim-recording
+          path: |
+            ${{ runner.temp }}/review-sim.mp4
+            ${{ runner.temp }}/shots
+            ${{ runner.temp }}/app-console.log
+            ${{ runner.temp }}/autopilot.log
+            ${{ runner.temp }}/sim-1.log
+            ${{ runner.temp }}/sim-x86.log
+          if-no-files-found: warn
+          retention-days: 14
