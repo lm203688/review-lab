@@ -68,12 +68,10 @@ jobs:
                   t = t.replace("[autoload]\n", "[autoload]\n\n" + line + "\n", 1)
               else:
                   t = t.rstrip() + "\n\n[autoload]\n\n" + line + "\n"
-          for key, val in (("viewport_width", W), ("viewport_height", H),
-                           ("window_width_override", W), ("window_height_override", H),
-                           ("window_width", W), ("window_height", H)):
-              t, n = re.subn(rf"^{key}=\d+", f"{key}={val}", t, flags=re.M)
-              if n:
-                  print(f"{key} -> {val}")
+          for key, val in (("window/size/window_width_override", W),
+                           ("window/size/window_height_override", H)):
+              t, n = re.subn(rf"^{re.escape(key)}=\d+", f"{key}={val}", t, flags=re.M)
+              print(f"{key} -> {val} (hits={n})")
           p.write_text(t, encoding="utf8")
           PY
         env:
