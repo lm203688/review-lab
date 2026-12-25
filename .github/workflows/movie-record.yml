@@ -42,8 +42,11 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP"
           curl -fsSL -o game.zip "https://codeload.github.com/${{ inputs.game_repo }}/zip/refs/heads/main"
-          unzip -q game.zip
-          mv "$(ls -d */ | head -1)" game
+          rm -rf src game && mkdir -p src
+          unzip -q game.zip -d src
+          top=$(ls -d src/*/ | head -1)
+          mv "$top" game
+          rm -rf src
           ls game | head -40
 
       - name: Inject autopilot (build-time only)
