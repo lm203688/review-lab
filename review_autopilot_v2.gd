@@ -116,7 +116,7 @@ func _drag(nx: float, ny: float, nx2: float, ny2: float, ms: int) -> void:
 	var b := Vector2(nx2 * s.x, ny2 * s.y)
 	_send_button(a, true)
 	var steps := 12
-	var step_ms := max(16, ms / steps)
+	var step_ms: int = max(16, int(ms / steps))
 	for i in range(1, steps + 1):
 		await get_tree().create_timer(float(step_ms) / 1000.0).timeout
 		var t := float(i) / float(steps)
@@ -139,7 +139,7 @@ func _process(_delta: float) -> void:
 		return
 	_busy = true
 	var act: Dictionary = _plan[_idx]
-	var kind := String(act.get("t", "tap"))
+	var kind: String = str(act.get("t", "tap"))
 	if kind == "wait":
 		_wait = float(act.get("ms", 1000)) / 1000.0
 		_idx += 1
