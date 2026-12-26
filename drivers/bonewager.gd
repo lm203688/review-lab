@@ -22,7 +22,7 @@ func _tap(id: String) -> void:
 	if main == null:
 		return
 	main._handle_button(id)
-	print("tap ", id)
+	print("t=%.1f tap %s" % [Time.get_ticks_msec() / 1000.0, id])
 
 
 func _run() -> void:
@@ -146,5 +146,6 @@ func _run() -> void:
 	_tap("settings_back")
 	await _wait(2.0)
 
-	print("DEMO DONE screen=", main.screen)
+	print("t=%.1f DEMO DONE screen=%s" % [Time.get_ticks_msec() / 1000.0, main.screen])
+	await _wait(3.0)
 	quit(0)
