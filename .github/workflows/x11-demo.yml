@@ -66,7 +66,14 @@ jobs:
           for key, val in (("window/size/window_width_override", W),
                            ("window/size/window_height_override", H)):
               t, n = re.subn(rf"^{re.escape(key)}=\d+", f"{key}={val}", t, flags=re.M)
-              print(f"{key} -> {val} (hits={n})")
+              if n == 0:
+                  if "[display]" not in t:
+                      print("project.godot has no [display] section; cannot size window")
+                      raise SystemExit(1)
+                  t = t.replace("[display]", f"[display]\n{key}={val}", 1)
+                  print(f"{key} appended -> {val}")
+              else:
+                  print(f"{key} -> {val} (hits={n})")
           p.write_text(t, encoding="utf8")
           PY
         env:
