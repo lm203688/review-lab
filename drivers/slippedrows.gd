@@ -80,6 +80,8 @@ func _run() -> void:
 			good = r
 		if int(sol[r]) == 0 and wrong < 0:
 			wrong = r
+	if wrong < 0:
+		wrong = 0
 	if good >= 0:
 		main._toggle_row(good)
 		await _wait(1.4)
