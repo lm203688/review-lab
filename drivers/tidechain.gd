@@ -35,15 +35,13 @@ func _edge_index(a: int, b: int) -> int:
 func _solve_remaining(step: float) -> int:
 	var taps := 0
 	var e = main.eng
-	var sol: Array = e.solution.duplicate()
-	for item in sol:
-		var ed: Dictionary = item
+	for ei in range(e.edges.size()):
+		var mult: int = int(e.solution_links[ei])
+		if mult <= 0:
+			continue
+		var ed: Dictionary = e.edges[ei]
 		var a: int = int(ed["a"])
 		var b: int = int(ed["b"])
-		var mult: int = int(ed["mult"])
-		var ei: int = _edge_index(a, b)
-		if ei < 0:
-			continue
 		while int(e.links[ei]) != mult:
 			await _clear_selection()
 			main._on_button("island:%d" % a)
